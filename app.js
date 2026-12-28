@@ -981,41 +981,35 @@
   }
 
   function startWhisperChunkLoop(audioStream) {
-    const chunkMs = (Number(state.settings.chunkSeconds) || 4) * 1000;
+    if (!window.MediaRecorder) {
+      setYtStatus('This browser cannot record tab audio for transcription. Try Chrome or Edge.');
+      return;
+    }
+
+    const chunkMs = Math.max(2000, (Number(state.settings.chunkSeconds) || 4) * 1000);
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : 'audio/webm';
+    let recorder;
+    try {
+      recorder = new MediaRecorder(audioStream, { mimeType });
+    } catch {
+      recorder = new MediaRecorder(audioStream);
+    }
+    state.recorder = recorder;
 
-    const recordOneChunk = () => {
-      if (!state.tabStream) return;
-      const chunks = [];
-      let recorder;
-      try {
-        recorder = new MediaRecorder(audioStream, { mimeType });
-      } catch {
-        recorder = new MediaRecorder(audioStream);
-      }
-      state.recorder = recorder;
-
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onstop = async () => {
-        if (chunks.length === 0) return;
-        const blob = new Blob(chunks, { type: mimeType });
-        if (blob.size < 2000) return;
-        await transcribeWithWhisper(blob);
-      };
-
-      recorder.start();
-      setTimeout(() => {
-        if (recorder.state === 'recording') recorder.stop();
-      }, chunkMs - 150);
+    // One recorder emits consecutive slices, avoiding gaps and overlapping
+    // recorders. Serialize requests so slow responses cannot reorder captions.
+    let transcriptionQueue = Promise.resolve();
+    recorder.ondataavailable = (event) => {
+      if (!event.data || event.data.size < 1000 || !state.tabStream) return;
+      const blob = event.data;
+      transcriptionQueue = transcriptionQueue
+        .then(() => transcribeWithWhisper(blob))
+        .catch((err) => setYtStatus(`Whisper request failed: ${err.message}`));
     };
-
-    recordOneChunk();
-    state.chunkIntervalId = setInterval(recordOneChunk, chunkMs);
+    recorder.onerror = () => setYtStatus('Tab audio recording stopped unexpectedly.');
+    recorder.start(chunkMs);
   }
 
   async function transcribeWithWhisper(audioBlob) {
