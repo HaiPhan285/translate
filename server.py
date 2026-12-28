@@ -511,9 +511,18 @@ class LiveTranslatorEngine:
                 if self.source_lang and self.source_lang != "auto":
                     lang_arg = self.source_lang.split("-")[0]
 
+                target_lang = self.target_lang or "es"
+                # Use faster-whisper's built-in open-source translation for any language -> English
+                use_whisper_translate = (
+                    target_lang.split("-")[0] == "en"
+                    and (lang_arg is None or lang_arg != "en")
+                    and not str(model_name).endswith(".en")
+                )
+
                 segments, info = model.transcribe(
                     audio,
                     language=lang_arg,
+                    task="translate" if use_whisper_translate else "transcribe",
                     beam_size=1,
                     best_of=1,
                     temperature=0.0,
@@ -548,7 +557,28 @@ class LiveTranslatorEngine:
                 caption_id = self.current_caption_id
                 sec = self.current_caption_sec
                 detected = getattr(info, "language", None) or self.source_lang
-                target_lang = self.target_lang
+
+                # If Whisper already translated directly to English, emit immediately with zero API call
+                if use_whisper_translate:
+                    self.broadcast(
+                        "caption",
+                        {
+                            "id": caption_id,
+                            "original": f"[{detected}]" if detected and detected != "en" else text,
+                            "translated": text,
+                            "lang": detected,
+                            "targetLang": target_lang,
+                            "sec": sec,
+                            "isFinal": is_final,
+                        },
+                    )
+                    if is_final:
+                        self.last_final_text = text
+                        self.last_partial_text = ""
+                        self.current_caption_id = None
+                    else:
+                        self.last_partial_text = text
+                    return
 
                 # Emit instantly if cached (or show original smoothly while translation runs async)
                 cached = lookup_cached_translation(text, detected, target_lang)
