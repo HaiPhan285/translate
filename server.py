@@ -40,6 +40,8 @@ SILENCE_RMS = float(os.environ.get("SILENCE_RMS", "0.005"))
 LEAD_IN_FRAMES = 1  # Keep 0.2s pre-roll so word onsets are not clipped
 TRANSLATE_TIMEOUT = float(os.environ.get("TRANSLATE_TIMEOUT", "3.5"))
 TRANSLATE_CACHE_SIZE = 500
+DEFAULT_WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+USE_WHISPER_TRANSLATE_OFFLINE = os.environ.get("WHISPER_TRANSLATE", "0") == "1"
 
 # Find ffmpeg binary (bundled via imageio-ffmpeg if system ffmpeg isn't installed)
 def get_ffmpeg_path() -> str:
@@ -528,9 +530,11 @@ class LiveTranslatorEngine:
                     lang_arg = self.source_lang.split("-")[0]
 
                 target_lang = self.target_lang or "es"
-                # Use faster-whisper's built-in open-source translation for any language -> English
+                # Default to transcribe + free Google gtx for highest accuracy and exact original text.
+                # Set WHISPER_TRANSLATE=1 to force offline Whisper-only English translation.
                 use_whisper_translate = (
-                    target_lang.split("-")[0] == "en"
+                    USE_WHISPER_TRANSLATE_OFFLINE
+                    and target_lang.split("-")[0] == "en"
                     and (lang_arg is None or lang_arg != "en")
                     and not str(model_name).endswith(".en")
                 )
@@ -539,11 +543,13 @@ class LiveTranslatorEngine:
                     audio,
                     language=lang_arg,
                     task="translate" if use_whisper_translate else "transcribe",
-                    beam_size=1,
-                    best_of=1,
+                    beam_size=3 if is_final else 1,
+                    best_of=3 if is_final else 1,
                     temperature=0.0,
-                    vad_filter=False,
+                    vad_filter=is_final,
+                    vad_parameters={"min_silence_duration_ms": 350} if is_final else None,
                     without_timestamps=True,
+                    initial_prompt=self.last_final_text[-180:] if self.last_final_text else None,
                     condition_on_previous_text=False,
                 )
 
@@ -823,7 +829,7 @@ class LinguaLiveHandler(SimpleHTTPRequestHandler):
                     return
                 source_lang = body.get("sourceLang", "auto")
                 target_lang = body.get("targetLang", "es")
-                model_name = body.get("model", "tiny")
+                model_name = body.get("model") or DEFAULT_WHISPER_MODEL
                 ENGINE.start(url, source_lang, target_lang, model_name=model_name)
                 self._send_json(200, {"ok": True, "state": "starting"})
             except Exception as exc:

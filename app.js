@@ -787,8 +787,7 @@
         body: JSON.stringify({
           url: streamUrl,
           sourceLang: state.sourceLang,
-          targetLang: state.targetLang,
-          model: 'tiny'
+          targetLang: state.targetLang
         })
       });
       const data = await res.json();
