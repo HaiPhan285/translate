@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinguaLive — YouTube Livestream Translator</title>
+  <meta name="description" content="Real-time translated subtitles and live transcript for YouTube videos and livestreams." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23ef4444'/><text x='16' y='22' text-anchor='middle' font-size='18' font-family='system-ui,sans-serif' font-weight='700' fill='white'>L</text></svg>" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m5 8 6 6" />
+            <path d="m4 14 6-6 2-3" />
+            <path d="M2 5h12" />
+            <path d="M7 2h1" />
+            <path d="m22 22-5-10-5 10" />
+            <path d="M14 18h6" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">LinguaLive</span>
+          <span class="status-pill" id="connectionBadge" title="Translation engine status">
+            <span class="status-dot"></span>
+            <span id="statusText">Live</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Mode Switcher -->
+      <nav class="mode-switch" role="tablist" aria-label="Translation mode">
+        <button class="mode-btn active" role="tab" aria-selected="true" data-mode="youtube" id="tabYoutube">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 17a24.12 24.12 0 0 1 0-10 2 2 0 0 1 1.4-1.4 49.56 49.56 0 0 1 16.2 0A2 2 0 0 1 21.5 7a24.12 24.12 0 0 1 0 10 2 2 0 0 1-1.4 1.4 49.55 49.55 0 0 1-16.2 0A2 2 0 0 1 2.5 17" />
+            <path d="m10 15 5-3-5-3z" />
+          </svg>
+          <span>YouTube Live</span>
+        </button>
+        <button class="mode-btn" role="tab" aria-selected="false" data-mode="translate" id="tabTranslate">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M4 17h16" />
+          </svg>
+          <span>Text &amp; Voice</span>
+        </button>
+        <button class="mode-btn" role="tab" aria-selected="false" data-mode="conversation" id="tabConversation">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>Conversation</span>
+        </button>
+      </nav>
+
+      <!-- Header Actions -->
+      <div class="topbar-actions">
+        <button class="icon-btn" id="historyBtn" aria-label="Open history and favorites" title="History &amp; Favorites">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M12 7v5l4 2" />
+          </svg>
+          <span class="badge-count" id="historyCount" hidden>0</span>
+        </button>
+        <button class="icon-btn" id="settingsBtn" aria-label="Open settings" title="Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+        <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode" title="Toggle theme">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" />
+            <path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <!-- Language Selector Bar -->
+      <section class="lang-bar" aria-label="Language selection">
+        <div class="lang-control">
+          <label class="sr-only" for="sourceLang">Source language</label>
+          <select id="sourceLang" class="lang-select"></select>
+        </div>
+
+        <button class="swap-btn" id="swapBtn" aria-label="Swap languages" title="Swap languages (Ctrl+Shift+S)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m16 3 4 4-4 4" />
+            <path d="M20 7H4" />
+            <path d="m8 21-4-4 4-4" />
+            <path d="M4 17h16" />
+          </svg>
+        </button>
+
+        <div class="lang-control">
+          <label class="sr-only" for="targetLang">Target language</label>
+          <select id="targetLang" class="lang-select"></select>
+        </div>
+      </section>
+
+      <!-- Mode 0 (Default): YouTube Live Stream Translator -->
+      <section id="youtubeView" class="yt-view" role="tabpanel" aria-labelledby="tabYoutube">
+        <!-- Stream URL Bar -->
+        <form class="yt-url-bar" id="ytForm" autocomplete="off">
+          <div class="yt-url-input-wrap">
+            <svg class="yt-input-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 17a24.12 24.12 0 0 1 0-10 2 2 0 0 1 1.4-1.4 49.56 49.56 0 0 1 16.2 0A2 2 0 0 1 21.5 7a24.12 24.12 0 0 1 0 10 2 2 0 0 1-1.4 1.4 49.55 49.55 0 0 1-16.2 0A2 2 0 0 1 2.5 17" />
+              <path d="m10 15 5-3-5-3z" />
+            </svg>
+            <input
+              type="text"
+              id="ytUrlInput"
+              class="yt-url-input"
+              placeholder="Paste a YouTube livestream or video URL (e.g. youtube.com/live/... or watch?v=...)"
+              aria-label="YouTube video or livestream URL"
+            />
+          </div>
+          <button type="submit" class="primary-btn yt-load-btn">Load Stream</button>
+        </form>
+
+        <!-- Two-column Studio Grid -->
+        <div class="yt-studio">
+          <!-- Left: Video Player + Subtitle Overlay + Live Capture Bar -->
+          <div class="yt-stage-col">
+            <div class="yt-player-frame" id="ytPlayerFrame">
+              <div class="yt-placeholder" id="ytPlaceholder">
+                <div class="yt-placeholder-icon" aria-hidden="true">
+                  <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.5 17a24.12 24.12 0 0 1 0-10 2 2 0 0 1 1.4-1.4 49.56 49.56 0 0 1 16.2 0A2 2 0 0 1 21.5 7a24.12 24.12 0 0 1 0 10 2 2 0 0 1-1.4 1.4 49.55 49.55 0 0 1-16.2 0A2 2 0 0 1 2.5 17" />
+                    <path d="m10 15 5-3-5-3z" />
+                  </svg>
+                </div>
+                <h3>Paste any YouTube Live URL above</h3>
+                <p>Then start Live Capture (mic or tab audio) or import subtitles to get real-time translated captions right over the stream.</p>
+              </div>
+
+              <iframe
+                id="ytIframe"
+                class="yt-iframe"
+                title="YouTube live stream player"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowfullscreen
+                hidden
+              ></iframe>
+
+              <!-- Floating Real-Time Translated Subtitle Overlay -->
+              <div class="subtitle-overlay size-md" id="subtitleOverlay" hidden>
+                <div class="sub-translated" id="subTranslated"></div>
+                <div class="sub-original" id="subOriginal"></div>
+              </div>
+            </div>
+
+            <!-- Live Capture Controls -->
+            <div class="yt-control-bar">
+              <div class="yt-control-left">
+                <button type="button" class="capture-btn live-stream-btn" id="ytAutoTranslateBtn" title="Automatically extract YouTube audio and translate live using free local Whisper">
+                  <span class="rec-dot"></span>
+                  <span id="ytAutoTranslateLabel">Auto-Translate Stream</span>
+                </button>
+                <button type="button" class="capture-btn live-mic-btn" id="ytMicCaptureBtn" title="Listen live via microphone or virtual audio cable">
+                  <span class="rec-dot"></span>
+                  <span id="ytMicCaptureLabel">Mic Listen</span>
+                </button>
+                <button type="button" class="capture-btn tab-audio-btn" id="ytTabCaptureBtn" title="Capture browser tab audio directly (pair with a Whisper endpoint in Settings for automatic transcription)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="20" height="14" x="2" y="3" rx="2" />
+                    <path d="M8 21h8" /><path d="M12 17v4" />
+                  </svg>
+                  <span id="ytTabCaptureLabel">Tab Audio</span>
+                </button>
+                <div class="audio-meter" id="audioMeter" title="Captured audio level" hidden>
+                  <div class="audio-meter-fill" id="audioMeterFill"></div>
+                </div>
+              </div>
+
+              <div class="yt-control-right">
+                <button type="button" class="chip-toggle active" id="toggleBilingualBtn" title="Show both original and translated captions">
+                  Bilingual
+                </button>
+                <button type="button" class="chip-toggle" id="toggleAutoSpeakYtBtn" title="Read translated subtitles aloud">
+                  TTS
+                </button>
+                <select id="subSizeSelect" class="mini-select" aria-label="Subtitle font size" title="Subtitle size">
+                  <option value="size-sm">CC S</option>
+                  <option value="size-md" selected>CC M</option>
+                  <option value="size-lg">CC L</option>
+                </select>
+                <button type="button" class="chip-toggle active" id="toggleOverlayBtn" title="Show/hide subtitle overlay">
+                  CC
+                </button>
+              </div>
+            </div>
+
+            <!-- Live Interim Status Strip -->
+            <div class="yt-status-strip" id="ytStatusStrip">
+              <span id="ytLiveStatusText">Paste a YouTube Live URL and click <strong>Load Stream</strong> — free local Whisper will automatically extract the audio and stream translated subtitles over the video (no API key needed).</span>
+            </div>
+
+            <!-- Quick Manual Caption / Test Line Bar -->
+            <div class="yt-manual-bar">
+              <input
+                type="text"
+                id="ytManualInput"
+                placeholder="Type or paste a live stream line to test translated subtitles immediately…"
+                aria-label="Test subtitle line"
+              />
+              <button type="button" class="save-history-btn" id="ytManualSendBtn">Translate Line</button>
+              <label class="file-btn" title="Import .srt or .vtt subtitle file">
+                <input type="file" id="ytSubFileInput" accept=".srt,.vtt,.txt" hidden />
+                Import CC
+              </label>
+            </div>
+          </div>
+
+          <!-- Right: Live Scrolling Translated Transcript -->
+          <aside class="yt-transcript-panel" aria-label="Live translated transcript">
+            <div class="yt-transcript-head">
+              <div>
+                <h2>Live Transcript</h2>
+                <span class="yt-transcript-count" id="ytTranscriptCount">0 lines</span>
+              </div>
+              <div class="yt-transcript-actions">
+                <button type="button" class="text-btn" id="ytExportSrtBtn" title="Download translated SRT subtitles">Export .srt</button>
+                <button type="button" class="text-btn" id="ytExportTxtBtn" title="Download translated transcript">Export .txt</button>
+                <button type="button" class="text-btn danger" id="ytClearTranscriptBtn">Clear</button>
+              </div>
+            </div>
+
+            <div class="yt-transcript-feed" id="ytTranscriptFeed" aria-live="polite">
+              <div class="yt-transcript-empty" id="ytTranscriptEmpty">
+                <p>Translated lines from the livestream will appear here with timestamps as they come in.</p>
+                <button type="button" class="phrase-chip" id="ytDemoLineBtn">Run sample live line</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Mode 1: Dual-Pane Text & Voice Translator -->
+      <section id="translateView" class="translator-view" role="tabpanel" aria-labelledby="tabTranslate" hidden>
+        <div class="translator-card">
+          <!-- Source Pane -->
+          <div class="pane pane-source">
+            <div class="pane-header">
+              <span class="pane-label" id="sourceLabel">Auto-detect</span>
+              <div class="pane-header-actions">
+                <span class="detected-pill" id="detectedPill" hidden></span>
+                <button class="mini-btn" id="clearBtn" title="Clear text" aria-label="Clear source text" hidden>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              id="sourceText"
+              class="text-area"
+              placeholder="Type, paste, or tap the microphone to translate live…"
+              maxlength="2000"
+              spellcheck="true"
+              aria-label="Text to translate"
+            ></textarea>
+
+            <div class="interim-transcript" id="interimTranscript" hidden></div>
+
+            <div class="pane-footer">
+              <div class="footer-left">
+                <button class="tool-btn mic-btn" id="micBtn" aria-label="Start live voice translation" title="Live voice input">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" x2="12" y1="19" y2="22" />
+                  </svg>
+                  <span class="mic-label" id="micLabel">Speak</span>
+                </button>
+                <button class="tool-btn" id="speakSourceBtn" aria-label="Listen to source text" title="Listen">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                  </svg>
+                </button>
+              </div>
+              <div class="footer-right">
+                <span class="char-count" id="charCount">0 / 2000</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane-divider" aria-hidden="true"></div>
+
+          <!-- Target Pane -->
+          <div class="pane pane-target">
+            <div class="pane-header">
+              <span class="pane-label" id="targetLabel">Spanish</span>
+              <div class="pane-header-actions">
+                <span class="loading-indicator" id="loadingIndicator" hidden>
+                  <span class="spinner"></span>
+                  <span>Translating…</span>
+                </span>
+                <span class="engine-tag" id="engineTag" hidden></span>
+              </div>
+            </div>
+
+            <div
+              id="targetText"
+              class="target-output"
+              aria-live="polite"
+              aria-label="Translated text"
+              data-placeholder="Translation appears here live…"
+            ></div>
+
+            <div class="pane-notice" id="paneNotice" hidden></div>
+
+            <div class="pane-footer">
+              <div class="footer-left">
+                <button class="tool-btn" id="speakTargetBtn" aria-label="Listen to translation" title="Listen" disabled>
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                  </svg>
+                </button>
+                <button class="tool-btn" id="copyBtn" aria-label="Copy translation" title="Copy translation (Ctrl+Shift+C)" disabled>
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                  </svg>
+                </button>
+                <button class="tool-btn" id="saveFavBtn" aria-label="Save to favorites" title="Save favorite" disabled>
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                  </svg>
+                </button>
+              </div>
+              <div class="footer-right">
+                <button class="save-history-btn" id="translateNowBtn" title="Translate now (Ctrl+Enter)">
+                  Translate
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Phrases Strip -->
+        <section class="quick-phrases" aria-label="Quick phrases">
+          <span class="quick-label">Try a phrase:</span>
+          <div class="chip-row" id="quickChips"></div>
+        </section>
+
+        <!-- Shortcut Hint -->
+        <div class="shortcut-bar">
+          <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> Translate</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> Swap</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> Copy</span>
+        </div>
+      </section>
+
+      <!-- Mode 2: Live Conversation View -->
+      <section id="conversationView" class="conversation-view" role="tabpanel" aria-labelledby="tabConversation" hidden>
+        <div class="conversation-card">
+          <div class="conv-header">
+            <div>
+              <h2>Live Conversation</h2>
+              <p>Take turns speaking or typing. Messages translate both ways automatically.</p>
+            </div>
+            <button class="text-btn" id="clearConvBtn">Clear chat</button>
+          </div>
+
+          <div class="conv-feed" id="convFeed" aria-live="polite">
+            <div class="conv-empty" id="convEmpty">
+              <div class="conv-empty-icon" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              </div>
+              <p>Tap either speaker button below or send a message to start a live bilingual conversation.</p>
+            </div>
+          </div>
+
+          <div class="conv-controls">
+            <div class="speaker-box speaker-a">
+              <div class="speaker-box-head">
+                <span class="speaker-dot dot-a"></span>
+                <span id="speakerALangLabel">English</span>
+              </div>
+              <div class="speaker-input-row">
+                <input type="text" id="speakerAInput" placeholder="Type message…" aria-label="Speaker A message" />
+                <button class="circle-btn" id="speakerASend" title="Send" aria-label="Send Speaker A message">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" />
+                  </svg>
+                </button>
+                <button class="circle-btn mic-circle" id="speakerAMic" title="Speak" aria-label="Speak as Speaker A">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" x2="12" y1="19" y2="22" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="speaker-box speaker-b">
+              <div class="speaker-box-head">
+                <span class="speaker-dot dot-b"></span>
+                <span id="speakerBLangLabel">Spanish</span>
+              </div>
+              <div class="speaker-input-row">
+                <input type="text" id="speakerBInput" placeholder="Type message…" aria-label="Speaker B message" />
+                <button class="circle-btn" id="speakerBSend" title="Send" aria-label="Send Speaker B message">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" />
+                  </svg>
+                </button>
+                <button class="circle-btn mic-circle" id="speakerBMic" title="Speak" aria-label="Speak as Speaker B">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" x2="12" y1="19" y2="22" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over History & Favorites Drawer -->
+  <div class="backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="drawer" id="historyDrawer" aria-label="Translation history and favorites" aria-hidden="true">
+    <div class="drawer-header">
+      <h2>History &amp; Favorites</h2>
+      <button class="icon-btn" id="closeHistoryBtn" aria-label="Close history">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-tabs">
+      <button class="drawer-tab active" data-tab="recent" id="tabRecent">Recent</button>
+      <button class="drawer-tab" data-tab="favorites" id="tabFavorites">Favorites</button>
+    </div>
+
+    <div class="drawer-search">
+      <input type="search" id="historySearch" placeholder="Search translations…" aria-label="Search history" />
+    </div>
+
+    <div class="drawer-list" id="historyList"></div>
+
+    <div class="drawer-footer">
+      <button class="text-btn danger" id="clearHistoryBtn">Clear recent history</button>
+    </div>
+  </aside>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Settings</h2>
+        <button class="icon-btn" id="closeSettingsBtn" aria-label="Close settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="setting-group">
+          <label class="setting-label" for="engineSelect">Translation engine</label>
+          <select id="engineSelect" class="setting-input">
+            <option value="mymemory">MyMemory (Free, no key required)</option>
+            <option value="libretranslate">LibreTranslate (Custom / self-hosted)</option>
+            <option value="offline">Offline Phrasebook Only</option>
+          </select>
+        </div>
+
+        <div class="setting-group" id="libreUrlGroup" hidden>
+          <label class="setting-label" for="libreUrl">LibreTranslate endpoint URL</label>
+          <input type="url" id="libreUrl" class="setting-input" placeholder="https://libretranslate.com/translate" />
+          <label class="setting-label" for="libreKey" style="margin-top:10px;">API Key (optional)</label>
+          <input type="password" id="libreKey" class="setting-input" placeholder="Optional API key" />
+        </div>
+
+        <hr class="setting-divider" />
+
+        <div class="setting-group">
+          <label class="setting-label" for="whisperUrl">Tab Audio Transcription (Whisper-compatible endpoint)</label>
+          <input type="url" id="whisperUrl" class="setting-input" placeholder="https://api.openai.com/v1/audio/transcriptions" />
+          <span class="setting-desc">Optional. Used by <strong>Capture Tab Audio</strong> to transcribe live stream audio chunks directly (supports OpenAI Whisper or a local Faster-Whisper server).</span>
+          <label class="setting-label" for="whisperKey" style="margin-top:8px;">Transcription API Key (optional)</label>
+          <input type="password" id="whisperKey" class="setting-input" placeholder="sk-... (stored only in your browser)" />
+          <div class="setting-inline-row">
+            <label class="setting-label" for="whisperModel">Model</label>
+            <input type="text" id="whisperModel" class="setting-input compact" placeholder="whisper-1" />
+          </div>
+          <div class="setting-inline-row">
+            <label class="setting-label" for="chunkSeconds">Chunk interval</label>
+            <select id="chunkSeconds" class="setting-input compact">
+              <option value="3">3 seconds</option>
+              <option value="4" selected>4 seconds</option>
+              <option value="6">6 seconds</option>
+              <option value="10">10 seconds</option>
+            </select>
+          </div>
+        </div>
+
+        <hr class="setting-divider" />
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Auto-speak translation</div>
+            <div class="setting-desc">Read translated lines aloud automatically in live modes.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoSpeakToggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Live typing delay</div>
+            <div class="setting-desc">How fast translation runs after you pause typing.</div>
+          </div>
+          <select id="debounceSelect" class="setting-input compact">
+            <option value="250">Fast (250ms)</option>
+            <option value="450" selected>Balanced (450ms)</option>
+            <option value="800">Relaxed (800ms)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Voice recognition support</div>
+            <div class="setting-desc" id="speechSupportInfo">Checking browser support…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="primary-btn" id="saveSettingsBtn">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
