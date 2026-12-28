@@ -11,6 +11,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,8 +30,16 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 
 SAMPLE_RATE = 16000
 BYTES_PER_SAMPLE = 2  # int16 PCM
-CHUNK_SECONDS = float(os.environ.get("CHUNK_SECONDS", "4.0"))
-CHUNK_BYTES = int(SAMPLE_RATE * BYTES_PER_SAMPLE * CHUNK_SECONDS)
+FRAME_SECONDS = 0.2
+FRAME_BYTES = int(SAMPLE_RATE * BYTES_PER_SAMPLE * FRAME_SECONDS)
+STEP_SECONDS = float(os.environ.get("STEP_SECONDS", "1.2"))
+MAX_UTTERANCE_SECONDS = float(os.environ.get("MAX_UTTERANCE_SECONDS", "6.0"))
+SILENCE_FINALIZE_SECONDS = float(os.environ.get("SILENCE_FINALIZE_SECONDS", "0.7"))
+MAX_QUEUE_FRAMES = int(float(os.environ.get("MAX_LAG_SECONDS", "8.0")) / FRAME_SECONDS)
+SILENCE_RMS = float(os.environ.get("SILENCE_RMS", "0.008"))
+LEAD_IN_FRAMES = 1  # Keep 0.2s pre-roll so word onsets are not clipped
+TRANSLATE_TIMEOUT = float(os.environ.get("TRANSLATE_TIMEOUT", "3.5"))
+TRANSLATE_CACHE_SIZE = 500
 
 # Find ffmpeg binary (bundled via imageio-ffmpeg if system ffmpeg isn't installed)
 def get_ffmpeg_path() -> str:
@@ -54,8 +64,25 @@ FFMPEG_BIN = get_ffmpeg_path()
 YTDLP_CMD = get_ytdlp_cmd()
 
 
+_TRANSLATE_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+_TRANSLATE_LOCK = threading.Lock()
+_SPACE_RE = re.compile(r"\s+")
+_REPEAT_PHRASE_RE = re.compile(r"\b(\w+(?:\s+\w+){0,3})(?:\s+\1\b){2,}", re.IGNORECASE)
+
+
+def clean_transcript(text: str) -> str:
+    """Normalize whitespace and collapse obvious Whisper repetition loops."""
+    cleaned = _SPACE_RE.sub(" ", (text or "").strip())
+    if not cleaned:
+        return ""
+    cleaned = _REPEAT_PHRASE_RE.sub(r"\1", cleaned)
+    if cleaned.strip(".,!?;:-–—…\"' ") == "":
+        return ""
+    return cleaned.strip()
+
+
 def translate_free(text: str, source_lang: str, target_lang: str) -> str:
-    """Translate text for free using MyMemory API (no API key required)."""
+    """Translate text for free using MyMemory API with LRU caching and short timeout."""
     cleaned = text.strip()
     if not cleaned:
         return ""
@@ -65,19 +92,44 @@ def translate_free(text: str, source_lang: str, target_lang: str) -> str:
     if src != "autodetect" and src.split("-")[0] == tgt.split("-")[0]:
         return cleaned
 
+    cache_key = (src, tgt, cleaned.lower())
+    with _TRANSLATE_LOCK:
+        cached = _TRANSLATE_CACHE.get(cache_key)
+        if cached is not None:
+            _TRANSLATE_CACHE.move_to_end(cache_key)
+            return cached
+
     params = urllib.parse.urlencode({"q": cleaned, "langpair": f"{src}|{tgt}"})
     url = f"https://api.mymemory.translated.net/get?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "LinguaLive/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             translated = data.get("responseData", {}).get("translatedText", "")
             if translated:
-                return html.unescape(translated)
+                result = html.unescape(translated).strip()
+                with _TRANSLATE_LOCK:
+                    _TRANSLATE_CACHE[cache_key] = result
+                    _TRANSLATE_CACHE.move_to_end(cache_key)
+                    while len(_TRANSLATE_CACHE) > TRANSLATE_CACHE_SIZE:
+                        _TRANSLATE_CACHE.popitem(last=False)
+                return result
     except Exception as exc:
         print(f"[translate] MyMemory error: {exc}", flush=True)
 
     return cleaned
+
+
+def lookup_cached_translation(text: str, source_lang: str, target_lang: str) -> str | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    src = "autodetect" if not source_lang or source_lang == "auto" else source_lang
+    tgt = target_lang or "en"
+    if src != "autodetect" and src.split("-")[0] == tgt.split("-")[0]:
+        return cleaned
+    with _TRANSLATE_LOCK:
+        return _TRANSLATE_CACHE.get((src, tgt, cleaned.lower()))
 
 
 class LiveTranslatorEngine:
@@ -97,7 +149,17 @@ class LiveTranslatorEngine:
         self.status_state = "idle"
         self.status_message = "Ready"
         self.seq = 0
-        self.last_text = ""
+        self.last_final_text = ""
+        self.last_partial_text = ""
+        self.current_caption_id: int | None = None
+        self.current_caption_sec = 0.0
+        self.audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
+        self.translate_queue: queue.Queue[dict] = queue.Queue(maxsize=40)
+        self.translate_thread: threading.Thread | None = None
+        self.reader_thread: threading.Thread | None = None
+        self.latest_partial_seq: dict[int, int] = {}
+        self.translate_seq = 0
+        self.translate_lock = threading.Lock()
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=100)
@@ -161,6 +223,13 @@ class LiveTranslatorEngine:
             raise RuntimeError("Could not extract an audio stream URL from YouTube.")
         return lines[0]
 
+    def _clear_queue(self, q: queue.Queue):
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
     def stop(self):
         self.stop_event.set()
         proc = self.ffmpeg_proc
@@ -174,6 +243,10 @@ class LiveTranslatorEngine:
                     proc.kill()
                 except Exception:
                     pass
+        self._clear_queue(self.audio_queue)
+        self._clear_queue(self.translate_queue)
+        self.current_caption_id = None
+        self.last_partial_text = ""
         self.running = False
         self.set_status("idle", "Live translation stopped.")
 
@@ -184,27 +257,150 @@ class LiveTranslatorEngine:
         self.target_lang = target_lang or "es"
         self.current_url = url.strip()
         self.start_time = time.time()
-        self.last_text = ""
+        self.last_final_text = ""
+        self.last_partial_text = ""
+        self.current_caption_id = None
+        self.current_caption_sec = 0.0
+        with self.translate_lock:
+            self.latest_partial_seq.clear()
         self.running = True
+
+        self.translate_thread = threading.Thread(
+            target=self._translate_loop,
+            args=(self.stop_event,),
+            daemon=True,
+        )
+        self.translate_thread.start()
 
         self.worker_thread = threading.Thread(
             target=self._run_loop,
-            args=(self.current_url, model_name),
+            args=(self.current_url, model_name, self.stop_event),
             daemon=True,
         )
         self.worker_thread.start()
 
-    def _run_loop(self, url: str, model_name: str):
+    def _enqueue_translation(self, caption_id: int, text: str, detected: str, target_lang: str, sec: float, is_final: bool):
+        with self.translate_lock:
+            self.translate_seq += 1
+            req_seq = self.translate_seq
+            self.latest_partial_seq[caption_id] = req_seq
+        job = {
+            "req_seq": req_seq,
+            "id": caption_id,
+            "text": text,
+            "detected": detected,
+            "targetLang": target_lang,
+            "sec": sec,
+            "isFinal": is_final,
+        }
+        try:
+            self.translate_queue.put_nowait(job)
+        except queue.Full:
+            # Drop oldest queued translation job to stay live
+            try:
+                self.translate_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.translate_queue.put_nowait(job)
+            except queue.Full:
+                pass
+
+    def _translate_loop(self, stop_event: threading.Event):
+        while not stop_event.is_set():
+            try:
+                job = self.translate_queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if stop_event.is_set():
+                break
+
+            caption_id = job["id"]
+            req_seq = job["req_seq"]
+            is_final = job["isFinal"]
+
+            # Skip stale partial jobs that were superseded by newer speech
+            if not is_final:
+                with self.translate_lock:
+                    if self.latest_partial_seq.get(caption_id) != req_seq:
+                        continue
+
+            translated = translate_free(job["text"], job["detected"], job["targetLang"])
+
+            if not is_final:
+                with self.translate_lock:
+                    if self.latest_partial_seq.get(caption_id) != req_seq:
+                        continue
+
+            self.broadcast(
+                "caption",
+                {
+                    "id": caption_id,
+                    "original": job["text"],
+                    "translated": translated,
+                    "lang": job["detected"],
+                    "targetLang": job["targetLang"],
+                    "sec": job["sec"],
+                    "isFinal": is_final,
+                },
+            )
+
+            if is_final:
+                with self.translate_lock:
+                    if self.latest_partial_seq.get(caption_id) == req_seq:
+                        self.latest_partial_seq.pop(caption_id, None)
+
+    def _audio_reader_loop(self, proc: subprocess.Popen, stop_event: threading.Event, err_holder: list[str]):
+        buf = bytearray()
+        dropped = 0
+        try:
+            while not stop_event.is_set():
+                data = proc.stdout.read(FRAME_BYTES) if proc.stdout else b""
+                if not data:
+                    if proc.poll() is not None:
+                        stderr_msg = ""
+                        if proc.stderr:
+                            stderr_msg = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                        if stderr_msg and not stop_event.is_set():
+                            err_holder.append(f"Audio stream ended: {stderr_msg.splitlines()[-1]}")
+                        break
+                    time.sleep(0.02)
+                    continue
+
+                buf.extend(data)
+                while len(buf) >= FRAME_BYTES:
+                    frame = bytes(buf[:FRAME_BYTES])
+                    del buf[:FRAME_BYTES]
+                    if self.audio_queue.full():
+                        try:
+                            self.audio_queue.get_nowait()
+                            dropped += 1
+                            if dropped % 10 == 1:
+                                print(f"[engine] Dropped stale audio frame to stay live (total={dropped})", flush=True)
+                        except queue.Empty:
+                            pass
+                    try:
+                        self.audio_queue.put_nowait(frame)
+                    except queue.Full:
+                        pass
+        finally:
+            # Sentinel to wake consumer when stream ends
+            try:
+                self.audio_queue.put_nowait(b"")
+            except queue.Full:
+                pass
+
+    def _run_loop(self, url: str, model_name: str, stop_event: threading.Event):
         import numpy as np
 
         try:
             self.set_status("extracting", "Extracting live audio stream from YouTube…")
             audio_url = self.resolve_stream_url(url)
-            if self.stop_event.is_set():
+            if stop_event.is_set():
                 return
 
             model = self.ensure_model(model_name)
-            if self.stop_event.is_set():
+            if stop_event.is_set():
                 return
 
             ffmpeg_cmd = [
@@ -212,12 +408,20 @@ class LiveTranslatorEngine:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
                 "1",
                 "-reconnect_delay_max",
                 "5",
+                "-analyzeduration",
+                "0",
+                "-probesize",
+                "32768",
                 "-i",
                 audio_url,
                 "-vn",
@@ -230,81 +434,200 @@ class LiveTranslatorEngine:
                 "pipe:1",
             ]
 
-            self.set_status("listening", f"Live translating stream audio ({CHUNK_SECONDS:.0f}s chunks)…")
+            self.set_status(
+                "listening",
+                f"Live streaming ({STEP_SECONDS:.1f}s smooth updates, auto-sync)…",
+            )
             proc = subprocess.Popen(
                 ffmpeg_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                bufsize=CHUNK_BYTES,
+                bufsize=FRAME_BYTES * 8,
             )
             self.ffmpeg_proc = proc
 
-            buf = bytearray()
-            while not self.stop_event.is_set():
-                data = proc.stdout.read(4096) if proc.stdout else b""
-                if not data:
-                    if proc.poll() is not None:
-                        stderr_msg = ""
-                        if proc.stderr:
-                            stderr_msg = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                        if stderr_msg:
-                            raise RuntimeError(f"Audio stream ended: {stderr_msg.splitlines()[-1]}")
-                        break
-                    time.sleep(0.05)
-                    continue
+            err_holder: list[str] = []
+            self.reader_thread = threading.Thread(
+                target=self._audio_reader_loop,
+                args=(proc, stop_event, err_holder),
+                daemon=True,
+            )
+            self.reader_thread.start()
 
-                buf.extend(data)
-                if len(buf) >= CHUNK_BYTES:
-                    chunk = bytes(buf[:CHUNK_BYTES])
-                    del buf[:CHUNK_BYTES]
+            utterance_frames: list[np.ndarray] = []
+            pre_roll: list[np.ndarray] = []
+            speech_active = False
+            silence_seconds = 0.0
+            utterance_seconds = 0.0
+            last_emit_time = 0.0
+            new_speech_since_emit = False
+            min_partial_frames = max(3, int(0.6 / FRAME_SECONDS))
 
-                    audio = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
-                    rms = float(np.sqrt(np.mean(audio * audio)))
-                    if rms < 0.008:
-                        continue  # skip near-silence
+            def transcribe_and_emit(is_final: bool):
+                nonlocal last_emit_time, new_speech_since_emit
+                if not utterance_frames:
+                    return
+                audio = np.concatenate(utterance_frames)
+                rms = float(np.sqrt(np.mean(audio * audio)))
+                if rms < SILENCE_RMS * 0.7:
+                    return
 
-                    lang_arg = None
-                    if self.source_lang and self.source_lang != "auto":
-                        lang_arg = self.source_lang.split("-")[0]
+                lang_arg = None
+                if self.source_lang and self.source_lang != "auto":
+                    lang_arg = self.source_lang.split("-")[0]
 
-                    segments, info = model.transcribe(
-                        audio,
-                        language=lang_arg,
-                        beam_size=1,
-                        vad_filter=True,
-                        vad_parameters={"min_silence_duration_ms": 400},
-                        condition_on_previous_text=False,
-                    )
+                segments, info = model.transcribe(
+                    audio,
+                    language=lang_arg,
+                    beam_size=1,
+                    best_of=1,
+                    temperature=0.0,
+                    vad_filter=False,
+                    without_timestamps=True,
+                    condition_on_previous_text=False,
+                )
 
-                    text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-                    if not text or len(text) < 2:
-                        continue
-                    # Avoid repeating identical consecutive lines
-                    if text.lower() == self.last_text.lower():
-                        continue
-                    self.last_text = text
+                raw_text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+                text = clean_transcript(raw_text)
+                last_emit_time = time.monotonic()
+                new_speech_since_emit = False
 
-                    detected = getattr(info, "language", None) or self.source_lang
-                    translated = translate_free(text, detected, self.target_lang)
+                if not text or len(text) < 2:
+                    return
+
+                # Skip duplicate final line
+                if is_final and text.lower() == self.last_final_text.lower():
+                    self.current_caption_id = None
+                    self.last_partial_text = ""
+                    return
+
+                # Skip unchanged partial line
+                if not is_final and text.lower() == self.last_partial_text.lower():
+                    return
+
+                if self.current_caption_id is None:
                     self.seq += 1
-                    elapsed = round(time.time() - self.start_time, 1)
+                    self.current_caption_id = self.seq
+                    self.current_caption_sec = round(time.time() - self.start_time, 1)
 
+                caption_id = self.current_caption_id
+                sec = self.current_caption_sec
+                detected = getattr(info, "language", None) or self.source_lang
+                target_lang = self.target_lang
+
+                # Emit instantly if cached (or show original smoothly while translation runs async)
+                cached = lookup_cached_translation(text, detected, target_lang)
+                if cached is not None:
                     self.broadcast(
                         "caption",
                         {
-                            "id": self.seq,
+                            "id": caption_id,
                             "original": text,
-                            "translated": translated,
+                            "translated": cached,
                             "lang": detected,
-                            "targetLang": self.target_lang,
-                            "sec": elapsed,
+                            "targetLang": target_lang,
+                            "sec": sec,
+                            "isFinal": is_final,
                         },
                     )
+                else:
+                    # Send immediate source/original update for partial responsiveness, then async translation
+                    if not is_final:
+                        self.broadcast(
+                            "caption",
+                            {
+                                "id": caption_id,
+                                "original": text,
+                                "translated": text,
+                                "lang": detected,
+                                "targetLang": target_lang,
+                                "sec": sec,
+                                "isFinal": False,
+                                "translating": True,
+                            },
+                        )
+                    self._enqueue_translation(caption_id, text, detected, target_lang, sec, is_final)
 
-            if not self.stop_event.is_set():
+                if is_final:
+                    self.last_final_text = text
+                    self.last_partial_text = ""
+                    self.current_caption_id = None
+                else:
+                    self.last_partial_text = text
+
+            while not stop_event.is_set():
+                try:
+                    frame_bytes = self.audio_queue.get(timeout=0.3)
+                except queue.Empty:
+                    # If speech went quiet for a bit, finalize cleanly
+                    if speech_active and utterance_frames and (time.monotonic() - last_emit_time) >= SILENCE_FINALIZE_SECONDS:
+                        transcribe_and_emit(is_final=True)
+                        utterance_frames.clear()
+                        speech_active = False
+                        silence_seconds = 0.0
+                        utterance_seconds = 0.0
+                    continue
+
+                if frame_bytes == b"":
+                    # Stream ended
+                    if speech_active and utterance_frames:
+                        transcribe_and_emit(is_final=True)
+                    if err_holder:
+                        raise RuntimeError(err_holder[0])
+                    break
+
+                frame = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(frame * frame)))
+                is_speech = rms >= SILENCE_RMS
+
+                if not speech_active:
+                    if is_speech:
+                        speech_active = True
+                        utterance_frames = list(pre_roll)
+                        utterance_frames.append(frame)
+                        utterance_seconds = len(utterance_frames) * FRAME_SECONDS
+                        silence_seconds = 0.0
+                        new_speech_since_emit = True
+                        last_emit_time = time.monotonic()
+                    else:
+                        pre_roll.append(frame)
+                        if len(pre_roll) > LEAD_IN_FRAMES:
+                            pre_roll.pop(0)
+                    continue
+
+                utterance_frames.append(frame)
+                utterance_seconds += FRAME_SECONDS
+
+                if is_speech:
+                    silence_seconds = 0.0
+                    new_speech_since_emit = True
+                else:
+                    silence_seconds += FRAME_SECONDS
+
+                now = time.monotonic()
+                should_finalize = (
+                    (silence_seconds >= SILENCE_FINALIZE_SECONDS and len(utterance_frames) >= min_partial_frames)
+                    or utterance_seconds >= MAX_UTTERANCE_SECONDS
+                )
+
+                if should_finalize:
+                    transcribe_and_emit(is_final=True)
+                    pre_roll = utterance_frames[-LEAD_IN_FRAMES:] if utterance_frames else []
+                    utterance_frames.clear()
+                    speech_active = False
+                    silence_seconds = 0.0
+                    utterance_seconds = 0.0
+                elif (
+                    new_speech_since_emit
+                    and len(utterance_frames) >= min_partial_frames
+                    and (now - last_emit_time) >= STEP_SECONDS
+                ):
+                    transcribe_and_emit(is_final=False)
+
+            if not stop_event.is_set():
                 self.set_status("idle", "Stream ended.")
         except Exception as exc:
-            if not self.stop_event.is_set():
+            if not stop_event.is_set():
                 print(f"[engine] ERROR: {exc}", flush=True)
                 self.broadcast("error", {"message": str(exc)})
                 self.set_status("error", f"Error: {exc}")

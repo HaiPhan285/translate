@@ -173,12 +173,15 @@
     // YouTube Live state
     ytVideoId: null,
     ytStartTime: Date.now(),
-    ytTranscript: [], // { id, sec, original, translated }
+    ytTranscript: [], // { id, sec, original, translated, isFinal }
+    ytLineEls: new Map(), // id -> { card, tr, orig, ts }
     ytBilingual: true,
     ytOverlayEnabled: true,
     ytAutoSpeak: false,
     ytInterimTimer: null,
     ytOverlayHideTimer: null,
+    ytLastInterimTranslated: '',
+    ytAutoScroll: true,
     // Tab audio capture state
     tabStream: null,
     audioCtx: null,
@@ -677,13 +680,17 @@
         es.addEventListener('caption', (e) => {
           try {
             const cap = JSON.parse(e.data);
-            updateSubtitleOverlay(cap.translated, cap.original);
+            const isFinal = cap.isFinal !== false;
+            const liveKey = cap.id !== undefined ? `sse_${cap.id}` : undefined;
+            updateSubtitleOverlay(cap.translated, cap.original, { isFinal });
             appendTranscriptLine({
+              id: liveKey,
               original: cap.original,
               translated: cap.translated,
-              sec: cap.sec
+              sec: cap.sec,
+              isFinal
             });
-            if (state.ytAutoSpeak && cap.translated) {
+            if (isFinal && state.ytAutoSpeak && cap.translated && !cap.translating) {
               speakText(cap.translated, state.targetLang);
             }
           } catch {
@@ -762,7 +769,7 @@
     }).catch(() => {});
   }
 
-  function updateSubtitleOverlay(translated, original) {
+  function updateSubtitleOverlay(translated, original, { isFinal = true } = {}) {
     if (!state.ytOverlayEnabled || (!translated && !original)) {
       el.subtitleOverlay.hidden = true;
       return;
@@ -770,32 +777,72 @@
     el.subTranslated.textContent = translated || '';
     el.subOriginal.textContent = state.ytBilingual ? original || '' : '';
     el.subOriginal.hidden = !state.ytBilingual || !original;
+    el.subtitleOverlay.classList.toggle('is-partial', !isFinal);
     el.subtitleOverlay.hidden = false;
 
     clearTimeout(state.ytOverlayHideTimer);
     state.ytOverlayHideTimer = setTimeout(() => {
       el.subtitleOverlay.hidden = true;
-    }, 12000);
+    }, 14000);
+  }
+
+  function isFeedNearBottom() {
+    const feed = el.ytTranscriptFeed;
+    return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+  }
+
+  function scrollTranscriptSmooth() {
+    if (!state.ytAutoScroll) return;
+    el.ytTranscriptFeed.scrollTo({
+      top: el.ytTranscriptFeed.scrollHeight,
+      behavior: 'smooth'
+    });
   }
 
   function setYtStatus(htmlText) {
     el.ytLiveStatusText.innerHTML = htmlText;
   }
 
-  function appendTranscriptLine({ original, translated, sec }) {
+  function appendTranscriptLine({ id, original, translated, sec, isFinal = true }) {
     const timestampSec = typeof sec === 'number' ? sec : (Date.now() - state.ytStartTime) / 1000;
+    const lineId = id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    // Smooth in-place update when an existing partial caption refines or finalizes
+    if (id && state.ytLineEls.has(id)) {
+      const refs = state.ytLineEls.get(id);
+      const existing = state.ytTranscript.find((item) => item.id === id);
+      if (existing) {
+        existing.original = original;
+        existing.translated = translated;
+        existing.sec = timestampSec;
+        existing.isFinal = isFinal;
+      }
+      refs.tr.textContent = translated;
+      refs.tr.dir = isRtl(state.targetLang) ? 'rtl' : 'ltr';
+      refs.orig.textContent = original;
+      refs.orig.dir = isRtl(state.sourceLang) ? 'rtl' : 'ltr';
+      refs.card.classList.toggle('is-partial', !isFinal);
+      refs.card.classList.toggle('is-final', isFinal);
+      if (refs.listenBtn) refs.listenBtn.onclick = () => speakText(translated, state.targetLang);
+      if (refs.copyBtn) refs.copyBtn.onclick = () => copyToClipboard(translated);
+      scrollTranscriptSmooth();
+      return;
+    }
+
     const entry = {
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: lineId,
       sec: timestampSec,
       original,
-      translated
+      translated,
+      isFinal
     };
     state.ytTranscript.push(entry);
     el.ytTranscriptEmpty.hidden = true;
-    el.ytTranscriptCount.textContent = `${state.ytTranscript.length} line${state.ytTranscript.length === 1 ? '' : 's'}`;
+    const finalizedCount = state.ytTranscript.length;
+    el.ytTranscriptCount.textContent = `${finalizedCount} line${finalizedCount === 1 ? '' : 's'}`;
 
     const card = document.createElement('div');
-    card.className = 'yt-line-card';
+    card.className = `yt-line-card ${isFinal ? 'is-final' : 'is-partial'}`;
 
     const meta = document.createElement('div');
     meta.className = 'yt-line-meta';
@@ -807,11 +854,11 @@
     const listenBtn = document.createElement('button');
     listenBtn.type = 'button';
     listenBtn.textContent = 'Listen';
-    listenBtn.addEventListener('click', () => speakText(translated, state.targetLang));
+    listenBtn.onclick = () => speakText(translated, state.targetLang);
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.textContent = 'Copy';
-    copyBtn.addEventListener('click', () => copyToClipboard(translated));
+    copyBtn.onclick = () => copyToClipboard(translated);
     actions.append(listenBtn, copyBtn);
     meta.append(ts, actions);
 
@@ -827,7 +874,11 @@
 
     card.append(meta, tr, orig);
     el.ytTranscriptFeed.appendChild(card);
-    el.ytTranscriptFeed.scrollTop = el.ytTranscriptFeed.scrollHeight;
+
+    if (id) {
+      state.ytLineEls.set(id, { card, tr, orig, ts, listenBtn, copyBtn });
+    }
+    scrollTranscriptSmooth();
   }
 
   async function processLiveCaption(rawText, { isFinal = true, sec } = {}) {
@@ -835,23 +886,27 @@
     if (!cleaned) return;
 
     if (!isFinal) {
-      updateSubtitleOverlay(cleaned, 'Listening…');
+      // Keep the previous translated text visible while translating interim speech so it never flickers
+      updateSubtitleOverlay(state.ytLastInterimTranslated || cleaned, cleaned, { isFinal: false });
       clearTimeout(state.ytInterimTimer);
       state.ytInterimTimer = setTimeout(async () => {
         try {
           const res = await translateText(cleaned, state.sourceLang, state.targetLang);
-          updateSubtitleOverlay(res.text, cleaned);
+          state.ytLastInterimTranslated = res.text;
+          updateSubtitleOverlay(res.text, cleaned, { isFinal: false });
         } catch {
-          // Keep showing interim source text
+          // Keep showing previous smooth interim text
         }
-      }, 320);
+      }, 220);
       return;
     }
 
+    clearTimeout(state.ytInterimTimer);
     try {
       const res = await translateText(cleaned, state.sourceLang, state.targetLang);
-      updateSubtitleOverlay(res.text, cleaned);
-      appendTranscriptLine({ original: cleaned, translated: res.text, sec });
+      state.ytLastInterimTranslated = '';
+      updateSubtitleOverlay(res.text, cleaned, { isFinal: true });
+      appendTranscriptLine({ original: cleaned, translated: res.text, sec, isFinal: true });
       if (state.ytAutoSpeak && res.text) {
         speakText(res.text, state.targetLang);
       }
@@ -862,7 +917,7 @@
         translatedText: res.text
       });
     } catch (err) {
-      updateSubtitleOverlay(cleaned, `Translation error: ${err.message}`);
+      updateSubtitleOverlay(cleaned, `Translation error: ${err.message}`, { isFinal: true });
     }
   }
 
@@ -1775,8 +1830,14 @@
 
     el.ytExportSrtBtn.addEventListener('click', exportTranscriptSrt);
     el.ytExportTxtBtn.addEventListener('click', exportTranscriptTxt);
+    el.ytTranscriptFeed.addEventListener('scroll', () => {
+      state.ytAutoScroll = isFeedNearBottom();
+    });
     el.ytClearTranscriptBtn.addEventListener('click', () => {
       state.ytTranscript = [];
+      state.ytLineEls.clear();
+      state.ytLastInterimTranslated = '';
+      state.ytAutoScroll = true;
       el.ytTranscriptFeed.innerHTML = '';
       el.ytTranscriptEmpty.hidden = false;
       el.ytTranscriptFeed.appendChild(el.ytTranscriptEmpty);
