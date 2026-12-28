@@ -188,6 +188,10 @@
     meterRaf: null,
     recorder: null,
     chunkIntervalId: null,
+    pcmProcessor: null,
+    localWhisperPipe: null,
+    localWhisperLoading: false,
+    localWhisperBusy: false,
     // Backend live stream state
     backendAvailable: false,
     backendRunning: false,
@@ -662,7 +666,9 @@
     if (state.backendAvailable) {
       startBackendStream(rawUrl.trim());
     } else {
-      el.ytLiveStatusText.textContent = `Loaded stream (${id}). Click Auto-Translate Stream or Mic Listen to begin.`;
+      setYtStatus(
+        `Loaded stream (${id}). Click <strong>Tab Audio</strong> (free in-browser Whisper, share tab audio) or <strong>Mic Listen</strong> (instant voice) to see live translated captions.`
+      );
     }
   }
 
@@ -915,19 +921,22 @@
     scrollTranscriptSmooth();
   }
 
-  async function processLiveCaption(rawText, { isFinal = true, sec } = {}) {
+  async function processLiveCaption(rawText, { isFinal = true, sec, liveId = 'mic_interim' } = {}) {
     const cleaned = (rawText || '').trim();
     if (!cleaned) return;
 
     if (!isFinal) {
       // Keep the previous translated text visible while translating interim speech so it never flickers
-      updateSubtitleOverlay(state.ytLastInterimTranslated || cleaned, cleaned, { isFinal: false });
+      const initialText = state.ytLastInterimTranslated || cleaned;
+      updateSubtitleOverlay(initialText, cleaned, { isFinal: false });
+      appendTranscriptLine({ id: liveId, original: cleaned, translated: initialText, sec, isFinal: false });
       clearTimeout(state.ytInterimTimer);
       state.ytInterimTimer = setTimeout(async () => {
         try {
           const res = await translateText(cleaned, state.sourceLang, state.targetLang);
           state.ytLastInterimTranslated = res.text;
           updateSubtitleOverlay(res.text, cleaned, { isFinal: false });
+          appendTranscriptLine({ id: liveId, original: cleaned, translated: res.text, sec, isFinal: false });
         } catch {
           // Keep showing previous smooth interim text
         }
@@ -940,7 +949,16 @@
       const res = await translateText(cleaned, state.sourceLang, state.targetLang);
       state.ytLastInterimTranslated = '';
       updateSubtitleOverlay(res.text, cleaned, { isFinal: true });
-      appendTranscriptLine({ original: cleaned, translated: res.text, sec, isFinal: true });
+      appendTranscriptLine({ id: liveId, original: cleaned, translated: res.text, sec, isFinal: true });
+      // Release interim key so the next utterance gets its own line card
+      if (liveId && state.ytLineEls.has(liveId)) {
+        const oldRefs = state.ytLineEls.get(liveId);
+        state.ytLineEls.delete(liveId);
+        const finalizedId = `${liveId}_${Date.now()}`;
+        const existing = state.ytTranscript.find((item) => item.id === liveId);
+        if (existing) existing.id = finalizedId;
+        if (oldRefs) state.ytLineEls.set(finalizedId, oldRefs);
+      }
       if (state.ytAutoSpeak && res.text) {
         speakText(res.text, state.targetLang);
       }
@@ -955,10 +973,20 @@
     }
   }
 
-  // Tab Audio Capture + Optional Whisper Chunk Transcription
+  // Tab Audio Capture + Whisper Transcription (API endpoint OR free in-browser Whisper)
   function stopTabCapture() {
     clearInterval(state.chunkIntervalId);
     state.chunkIntervalId = null;
+
+    if (state.pcmProcessor) {
+      try {
+        state.pcmProcessor.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      state.pcmProcessor.onaudioprocess = null;
+      state.pcmProcessor = null;
+    }
 
     if (state.recorder && state.recorder.state !== 'inactive') {
       try {
@@ -984,10 +1012,151 @@
       state.tabStream = null;
     }
 
+    state.localWhisperBusy = false;
     el.ytTabCaptureBtn.classList.remove('active-live');
     el.ytTabCaptureLabel.textContent = 'Tab Audio';
     el.audioMeter.hidden = true;
     el.audioMeterFill.style.width = '0%';
+  }
+
+  async function loadLocalBrowserWhisper() {
+    if (state.localWhisperPipe) return state.localWhisperPipe;
+    if (state.localWhisperLoading) return null;
+    state.localWhisperLoading = true;
+    setYtStatus('Loading free in-browser Whisper model (~40 MB, cached once in your browser)…');
+    try {
+      const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+      if (mod.env) {
+        mod.env.allowLocalModels = false;
+      }
+      const pipe = await mod.pipeline(
+        'automatic-speech-recognition',
+        'Xenova/whisper-tiny',
+        { dtype: 'q8' }
+      );
+      state.localWhisperPipe = pipe;
+      return pipe;
+    } catch (err) {
+      setYtStatus(
+        `Could not load in-browser Whisper (${err.message}). Try <strong>Mic Listen</strong> or add a Whisper API key in Settings.`
+      );
+      showToast('In-browser Whisper failed to load');
+      return null;
+    } finally {
+      state.localWhisperLoading = false;
+    }
+  }
+
+  function resampleTo16k(input, inputRate) {
+    if (inputRate === 16000) return input;
+    const ratio = inputRate / 16000;
+    const outLen = Math.round(input.length / ratio);
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const idx = i * ratio;
+      const low = Math.floor(idx);
+      const high = Math.min(input.length - 1, low + 1);
+      const frac = idx - low;
+      out[i] = input[low] * (1 - frac) + input[high] * frac;
+    }
+    return out;
+  }
+
+  async function startLocalWhisperTabLoop(audioCtx, sourceNode) {
+    const pipe = await loadLocalBrowserWhisper();
+    if (!pipe || !state.tabStream) return;
+
+    setYtStatus('Tab audio live! Transcribing & translating directly in your browser (free, no server)…');
+
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    // Route through a silent gain node so audio processing runs without echoing tab audio
+    const mute = audioCtx.createGain();
+    mute.gain.value = 0;
+    sourceNode.connect(processor);
+    processor.connect(mute);
+    mute.connect(audioCtx.destination);
+    state.pcmProcessor = processor;
+
+    let chunks = [];
+    let totalSamples = 0;
+    let silenceSec = 0;
+    let speechActive = false;
+    let lastEmitAt = performance.now();
+    let utteranceSeq = 0;
+    let lastPartial = '';
+    const sampleRate = 16000;
+    const silenceThreshold = 0.005;
+
+    const flushAndTranscribe = async (samples, isFinal) => {
+      if (state.localWhisperBusy || !state.tabStream || samples.length < sampleRate * 0.6) return;
+      state.localWhisperBusy = true;
+      const liveId = `tab_${utteranceSeq}`;
+      try {
+        const opts = { chunk_length_s: 30, stride_length_s: 5, task: 'transcribe' };
+        if (state.sourceLang && state.sourceLang !== 'auto') {
+          opts.language = state.sourceLang.split('-')[0];
+        }
+        const out = await pipe(samples, opts);
+        const text = (out?.text || '').replace(/\s+/g, ' ').trim();
+        if (!text || text.length < 2 || text === '[BLANK_AUDIO]' || text === '(inaudible)') return;
+        if (!isFinal && text.toLowerCase() === lastPartial.toLowerCase()) return;
+        lastPartial = isFinal ? '' : text;
+        await processLiveCaption(text, { isFinal, liveId });
+        if (isFinal) utteranceSeq += 1;
+      } catch (err) {
+        setYtStatus(`In-browser transcription error: ${err.message}`);
+      } finally {
+        state.localWhisperBusy = false;
+        lastEmitAt = performance.now();
+      }
+    };
+
+    processor.onaudioprocess = (event) => {
+      if (!state.tabStream) return;
+      const input = event.inputBuffer.getChannelData(0);
+      const pcm = resampleTo16k(input, audioCtx.sampleRate);
+
+      let sumSq = 0;
+      for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
+      const rms = Math.sqrt(sumSq / pcm.length);
+      const durSec = pcm.length / sampleRate;
+
+      if (!speechActive) {
+        if (rms >= silenceThreshold) {
+          speechActive = true;
+          silenceSec = 0;
+          chunks = [pcm];
+          totalSamples = pcm.length;
+          lastEmitAt = performance.now();
+        }
+        return;
+      }
+
+      chunks.push(pcm);
+      totalSamples += pcm.length;
+      silenceSec = rms >= silenceThreshold ? 0 : silenceSec + durSec;
+
+      const utteranceSec = totalSamples / sampleRate;
+      const sinceEmit = (performance.now() - lastEmitAt) / 1000;
+      const shouldFinalize = (silenceSec >= 0.75 && utteranceSec >= 0.8) || utteranceSec >= 6.0;
+      const shouldPartial = !shouldFinalize && utteranceSec >= 1.2 && sinceEmit >= 1.8;
+
+      if ((shouldFinalize || shouldPartial) && !state.localWhisperBusy) {
+        const merged = new Float32Array(totalSamples);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+        if (shouldFinalize) {
+          chunks = [];
+          totalSamples = 0;
+          speechActive = false;
+          silenceSec = 0;
+        }
+        flushAndTranscribe(merged, shouldFinalize);
+      }
+    };
   }
 
   async function startTabCapture() {
@@ -1051,7 +1220,8 @@
       };
       renderMeter();
 
-      // If Whisper endpoint & key are configured, transcribe chunks directly
+      // If Whisper endpoint & key are configured, transcribe chunks via API;
+      // otherwise run free in-browser Whisper directly with zero server or API key!
       const hasWhisper =
         state.settings.whisperUrl &&
         (state.settings.whisperKey || state.settings.whisperUrl.includes('localhost') || state.settings.whisperUrl.includes('127.0.0.1'));
@@ -1060,7 +1230,7 @@
         setYtStatus('Tab audio captured! Transcribing chunks live via Whisper endpoint…');
         startWhisperChunkLoop(audioOnlyStream);
       } else {
-        setYtStatus('Tab audio level is live! To auto-transcribe tab audio directly, add a Whisper API endpoint/key in <strong>Settings</strong> (or use <strong>Start Live Listen</strong> with speakers/virtual cable).');
+        startLocalWhisperTabLoop(audioCtx, source);
       }
     } catch (err) {
       if (err.name !== 'NotAllowedError') {
