@@ -368,6 +368,20 @@
     return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
   }
 
+  function formatClockTime(timeMs) {
+    const d = new Date(typeof timeMs === 'number' ? timeMs : Date.now());
+    return d.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+  }
+
+  function formatLineTimeLabel(sec, timeMs) {
+    return `${formatClockTime(timeMs)} · ${formatTimestamp(sec)}`;
+  }
+
   function formatSrtTime(totalSec) {
     const s = Math.max(0, totalSec);
     const hrs = String(Math.floor(s / 3600)).padStart(2, '0');
@@ -720,6 +734,7 @@
               original: cap.original,
               translated: cap.translated,
               sec: cap.sec,
+              timeMs: cap.timeMs,
               isFinal
             });
             if (isFinal && state.ytAutoSpeak && cap.translated && !cap.translating) {
@@ -843,8 +858,9 @@
     el.ytLiveStatusText.innerHTML = htmlText;
   }
 
-  function appendTranscriptLine({ id, original, translated, sec, isFinal = true }) {
+  function appendTranscriptLine({ id, original, translated, sec, timeMs, isFinal = true }) {
     const timestampSec = typeof sec === 'number' ? sec : (Date.now() - state.ytStartTime) / 1000;
+    const lineTimeMs = typeof timeMs === 'number' ? timeMs : Date.now();
     const lineId = id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
     // Smooth in-place update when an existing partial caption refines or finalizes
@@ -855,8 +871,10 @@
         existing.original = original;
         existing.translated = translated;
         existing.sec = timestampSec;
+        existing.timeMs = lineTimeMs;
         existing.isFinal = isFinal;
       }
+      if (refs.ts) refs.ts.textContent = formatLineTimeLabel(timestampSec, lineTimeMs);
       refs.tr.textContent = translated;
       refs.tr.dir = isRtl(state.targetLang) ? 'rtl' : 'ltr';
       refs.orig.textContent = original;
@@ -872,6 +890,7 @@
     const entry = {
       id: lineId,
       sec: timestampSec,
+      timeMs: lineTimeMs,
       original,
       translated,
       isFinal
@@ -887,7 +906,7 @@
     const meta = document.createElement('div');
     meta.className = 'yt-line-meta';
     const ts = document.createElement('span');
-    ts.textContent = formatTimestamp(timestampSec);
+    ts.textContent = formatLineTimeLabel(timestampSec, lineTimeMs);
 
     const actions = document.createElement('div');
     actions.className = 'yt-line-actions';

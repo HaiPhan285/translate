@@ -314,7 +314,16 @@ class LiveTranslatorEngine:
         )
         self.worker_thread.start()
 
-    def _enqueue_translation(self, caption_id: int, text: str, detected: str, target_lang: str, sec: float, is_final: bool):
+    def _enqueue_translation(
+        self,
+        caption_id: int,
+        text: str,
+        detected: str,
+        target_lang: str,
+        sec: float,
+        is_final: bool,
+        time_ms: int,
+    ):
         with self.translate_lock:
             self.translate_seq += 1
             req_seq = self.translate_seq
@@ -326,6 +335,7 @@ class LiveTranslatorEngine:
             "detected": detected,
             "targetLang": target_lang,
             "sec": sec,
+            "timeMs": time_ms,
             "isFinal": is_final,
         }
         try:
@@ -376,6 +386,7 @@ class LiveTranslatorEngine:
                     "lang": job["detected"],
                     "targetLang": job["targetLang"],
                     "sec": job["sec"],
+                    "timeMs": job.get("timeMs"),
                     "isFinal": is_final,
                 },
             )
@@ -497,9 +508,14 @@ class LiveTranslatorEngine:
             last_emit_time = 0.0
             new_speech_since_emit = False
             min_partial_frames = max(3, int(0.6 / FRAME_SECONDS))
+            total_frames = 0
+            stream_started = False
+            utterance_start_sec = 0.0
+            utterance_start_time_ms = int(time.time() * 1000)
+            current_caption_time_ms = utterance_start_time_ms
 
             def transcribe_and_emit(is_final: bool):
-                nonlocal last_emit_time, new_speech_since_emit
+                nonlocal last_emit_time, new_speech_since_emit, current_caption_time_ms
                 if not utterance_frames:
                     return
                 audio = np.concatenate(utterance_frames)
@@ -552,10 +568,12 @@ class LiveTranslatorEngine:
                 if self.current_caption_id is None:
                     self.seq += 1
                     self.current_caption_id = self.seq
-                    self.current_caption_sec = round(time.time() - self.start_time, 1)
+                    self.current_caption_sec = round(utterance_start_sec, 1)
+                    current_caption_time_ms = utterance_start_time_ms
 
                 caption_id = self.current_caption_id
                 sec = self.current_caption_sec
+                time_ms = current_caption_time_ms
                 detected = getattr(info, "language", None) or self.source_lang
 
                 # If Whisper already translated directly to English, emit immediately with zero API call
@@ -569,6 +587,7 @@ class LiveTranslatorEngine:
                             "lang": detected,
                             "targetLang": target_lang,
                             "sec": sec,
+                            "timeMs": time_ms,
                             "isFinal": is_final,
                         },
                     )
@@ -592,6 +611,7 @@ class LiveTranslatorEngine:
                             "lang": detected,
                             "targetLang": target_lang,
                             "sec": sec,
+                            "timeMs": time_ms,
                             "isFinal": is_final,
                         },
                     )
@@ -607,11 +627,12 @@ class LiveTranslatorEngine:
                                 "lang": detected,
                                 "targetLang": target_lang,
                                 "sec": sec,
+                                "timeMs": time_ms,
                                 "isFinal": False,
                                 "translating": True,
                             },
                         )
-                    self._enqueue_translation(caption_id, text, detected, target_lang, sec, is_final)
+                    self._enqueue_translation(caption_id, text, detected, target_lang, sec, is_final, time_ms)
 
                 if is_final:
                     self.last_final_text = text
@@ -641,13 +662,21 @@ class LiveTranslatorEngine:
                         raise RuntimeError(err_holder[0])
                     break
 
+                if not stream_started:
+                    stream_started = True
+                    self.start_time = time.time()
+
                 frame = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32) / 32768.0
                 rms = float(np.sqrt(np.mean(frame * frame)))
                 is_speech = rms >= SILENCE_RMS
+                frame_sec = total_frames * FRAME_SECONDS
+                total_frames += 1
 
                 if not speech_active:
                     if is_speech:
                         speech_active = True
+                        utterance_start_sec = max(0.0, frame_sec - len(pre_roll) * FRAME_SECONDS)
+                        utterance_start_time_ms = int(time.time() * 1000)
                         utterance_frames = list(pre_roll)
                         utterance_frames.append(frame)
                         utterance_seconds = len(utterance_frames) * FRAME_SECONDS
