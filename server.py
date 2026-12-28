@@ -36,7 +36,7 @@ STEP_SECONDS = float(os.environ.get("STEP_SECONDS", "1.2"))
 MAX_UTTERANCE_SECONDS = float(os.environ.get("MAX_UTTERANCE_SECONDS", "6.0"))
 SILENCE_FINALIZE_SECONDS = float(os.environ.get("SILENCE_FINALIZE_SECONDS", "0.7"))
 MAX_QUEUE_FRAMES = int(float(os.environ.get("MAX_LAG_SECONDS", "8.0")) / FRAME_SECONDS)
-SILENCE_RMS = float(os.environ.get("SILENCE_RMS", "0.008"))
+SILENCE_RMS = float(os.environ.get("SILENCE_RMS", "0.005"))
 LEAD_IN_FRAMES = 1  # Keep 0.2s pre-roll so word onsets are not clipped
 TRANSLATE_TIMEOUT = float(os.environ.get("TRANSLATE_TIMEOUT", "3.5"))
 TRANSLATE_CACHE_SIZE = 500
@@ -81,8 +81,50 @@ def clean_transcript(text: str) -> str:
     return cleaned.strip()
 
 
+def _translate_with_gtx(text: str, source_lang: str, target_lang: str) -> str | None:
+    """Translate text using the free, no-key Google Translate gtx endpoint."""
+    src = "auto" if not source_lang or source_lang == "auto" else source_lang
+    tgt = target_lang or "en"
+    params = urllib.parse.urlencode(
+        {"client": "gtx", "sl": src, "tl": tgt, "dt": "t", "q": text}
+    )
+    url = f"https://translate.googleapis.com/translate_a/single?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                parts = [seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0]]
+                joined = "".join(parts).strip()
+                if joined:
+                    return joined
+    except Exception as exc:
+        print(f"[translate] GTX error: {exc}", flush=True)
+    return None
+
+
+def _translate_with_mymemory(text: str, source_lang: str, target_lang: str) -> str | None:
+    """Fallback free translation using MyMemory API (ignores quota warnings)."""
+    src = "autodetect" if not source_lang or source_lang == "auto" else source_lang
+    tgt = target_lang or "en"
+    params = urllib.parse.urlencode({"q": text, "langpair": f"{src}|{tgt}"})
+    url = f"https://api.mymemory.translated.net/get?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "LinguaLive/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            status = int(data.get("responseStatus") or 200)
+            translated = (data.get("responseData", {}).get("translatedText") or "").strip()
+            if status != 200 or not translated or "MYMEMORY WARNING" in translated.upper():
+                return None
+            return html.unescape(translated).strip()
+    except Exception as exc:
+        print(f"[translate] MyMemory error: {exc}", flush=True)
+    return None
+
+
 def translate_free(text: str, source_lang: str, target_lang: str) -> str:
-    """Translate text for free using MyMemory API with LRU caching and short timeout."""
+    """Translate text for free with LRU caching: Google gtx primary, MyMemory fallback."""
     cleaned = text.strip()
     if not cleaned:
         return ""
@@ -99,23 +141,16 @@ def translate_free(text: str, source_lang: str, target_lang: str) -> str:
             _TRANSLATE_CACHE.move_to_end(cache_key)
             return cached
 
-    params = urllib.parse.urlencode({"q": cleaned, "langpair": f"{src}|{tgt}"})
-    url = f"https://api.mymemory.translated.net/get?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "LinguaLive/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=TRANSLATE_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            translated = data.get("responseData", {}).get("translatedText", "")
-            if translated:
-                result = html.unescape(translated).strip()
-                with _TRANSLATE_LOCK:
-                    _TRANSLATE_CACHE[cache_key] = result
-                    _TRANSLATE_CACHE.move_to_end(cache_key)
-                    while len(_TRANSLATE_CACHE) > TRANSLATE_CACHE_SIZE:
-                        _TRANSLATE_CACHE.popitem(last=False)
-                return result
-    except Exception as exc:
-        print(f"[translate] MyMemory error: {exc}", flush=True)
+    result = _translate_with_gtx(cleaned, source_lang, tgt) or _translate_with_mymemory(
+        cleaned, source_lang, tgt
+    )
+    if result:
+        with _TRANSLATE_LOCK:
+            _TRANSLATE_CACHE[cache_key] = result
+            _TRANSLATE_CACHE.move_to_end(cache_key)
+            while len(_TRANSLATE_CACHE) > TRANSLATE_CACHE_SIZE:
+                _TRANSLATE_CACHE.popitem(last=False)
+        return result
 
     return cleaned
 
@@ -419,9 +454,9 @@ class LiveTranslatorEngine:
                 "-reconnect_delay_max",
                 "5",
                 "-analyzeduration",
-                "0",
+                "500000",
                 "-probesize",
-                "32768",
+                "262144",
                 "-i",
                 audio_url,
                 "-vn",

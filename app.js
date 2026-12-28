@@ -501,7 +501,12 @@
       if (engine === 'libretranslate') {
         result = await translateWithLibre(trimmed, sourceLang, targetLang, signal);
       } else {
-        result = await translateWithMyMemory(trimmed, sourceLang, targetLang, signal);
+        try {
+          result = await translateWithGtx(trimmed, sourceLang, targetLang, signal);
+        } catch (gtxErr) {
+          if (gtxErr.name === 'AbortError') throw gtxErr;
+          result = await translateWithMyMemory(trimmed, sourceLang, targetLang, signal);
+        }
       }
       state.cache.set(cacheKey, result);
       return result;
@@ -520,6 +525,30 @@
     }
   }
 
+  async function translateWithGtx(text, sourceLang, targetLang, signal) {
+    const src = sourceLang === 'auto' ? 'auto' : sourceLang;
+    const url = new URL('https://translate.googleapis.com/translate_a/single');
+    url.searchParams.set('client', 'gtx');
+    url.searchParams.set('sl', src);
+    url.searchParams.set('tl', targetLang);
+    url.searchParams.set('dt', 't');
+    url.searchParams.set('q', text);
+
+    const res = await fetch(url.toString(), { signal });
+    if (!res.ok) throw new Error(`Translation service returned ${res.status}`);
+    const data = await res.json();
+    const segments = Array.isArray(data?.[0]) ? data[0] : [];
+    const translated = segments
+      .map((seg) => (Array.isArray(seg) && seg[0] ? seg[0] : ''))
+      .join('')
+      .trim();
+    if (!translated) {
+      throw new Error('Empty translation response');
+    }
+    const detected = sourceLang === 'auto' && typeof data?.[2] === 'string' ? data[2] : null;
+    return { text: translated, detected, engine: 'Google Translate (Free)', notice: null };
+  }
+
   async function translateWithMyMemory(text, sourceLang, targetLang, signal) {
     const src = sourceLang === 'auto' ? 'autodetect' : sourceLang;
     const url = new URL('https://api.mymemory.translated.net/get');
@@ -529,11 +558,13 @@
     const res = await fetch(url.toString(), { signal });
     if (!res.ok) throw new Error(`Translation service returned ${res.status}`);
     const data = await res.json();
-    if (!data?.responseData?.translatedText) {
-      throw new Error(data?.responseDetails || 'Empty translation response');
+    const rawText = data?.responseData?.translatedText || '';
+    const statusCode = Number(data?.responseStatus || 200);
+    if (!rawText || statusCode !== 200 || rawText.toUpperCase().includes('MYMEMORY WARNING')) {
+      throw new Error(data?.responseDetails || 'MyMemory quota exceeded');
     }
 
-    const translated = decodeHtmlEntities(data.responseData.translatedText);
+    const translated = decodeHtmlEntities(rawText);
     let detected = null;
     if (sourceLang === 'auto' && data.responseData.detectedLanguage) {
       detected = data.responseData.detectedLanguage;
@@ -541,12 +572,7 @@
       detected = data.matches[0].source;
     }
 
-    let notice = null;
-    if (data.responseStatus && Number(data.responseStatus) !== 200) {
-      notice = data.responseDetails || 'Translation may be limited.';
-    }
-
-    return { text: translated, detected, engine: 'MyMemory', notice };
+    return { text: translated, detected, engine: 'MyMemory', notice: null };
   }
 
   async function translateWithLibre(text, sourceLang, targetLang, signal) {
@@ -715,6 +741,14 @@
   }
 
   async function startBackendStream(url) {
+    if (!state.backendAvailable) {
+      setYtStatus(
+        'This static GitHub Pages link has no backend server for auto-extracting YouTube streams. Click <strong>Mic Listen</strong> for instant free live translation right in your browser, or open the hosted Render/Hugging Face backend URL for automatic YouTube stream capture.'
+      );
+      showToast('Use Mic Listen here, or open the hosted backend link');
+      return;
+    }
+
     const streamUrl = (url || el.ytUrlInput.value || '').trim();
     if (!streamUrl) {
       showToast('Paste a YouTube livestream URL first.');

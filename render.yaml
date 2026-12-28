@@ -8,5 +8,13 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: 10000
-      - key: CHUNK_SECONDS
-        value: 4
+      - key: STEP_SECONDS
+        value: "1.2"
+      - key: SILENCE_FINALIZE_SECONDS
+        value: "0.7"
+      - key: MAX_UTTERANCE_SECONDS
+        value: "6.0"
+      - key: MAX_LAG_SECONDS
+        value: "8.0"
+      - key: SILENCE_RMS
+        value: "0.005"
