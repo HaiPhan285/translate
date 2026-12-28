@@ -1,3 +1,13 @@
+---
+title: LinguaLive
+emoji: 🎙️
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # LinguaLive — Free Real-Time YouTube Livestream Translator
 
 Watch any **YouTube livestream or video** with **free, real-time translated subtitles** — no paid API keys required.
