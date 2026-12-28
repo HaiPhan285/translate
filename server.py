@@ -456,6 +456,7 @@ class LiveTranslatorEngine:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-re",
                 "-fflags",
                 "nobuffer",
                 "-flags",
