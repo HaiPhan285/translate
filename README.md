@@ -19,8 +19,8 @@ Watch any **YouTube livestream or video** with **free, real-time translated subt
 ### Install & Run
 
 ```bash
-git clone https://github.com/HaiPhan285/lingualive.git
-cd lingualive
+git clone https://github.com/HaiPhan285/translate.git
+cd translate
 
 python3 -m venv .venv
 source .venv/bin/activate   # On Windows: .venv\Scripts\activate
