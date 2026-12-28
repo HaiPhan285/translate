@@ -35,6 +35,17 @@ Then open **http://127.0.0.1:8000** in your browser!
 2. Paste a YouTube livestream or video URL and click **Load Stream**.
 3. On the first run, Whisper downloads the free `tiny` model (~75 MB) once — after that, live translated subtitles stream automatically over the video.
 
+## Deploy Online (Share a Public Link)
+
+### Full Backend (Auto-Translate YouTube Streams)
+- **Hugging Face Spaces (Free, Docker)**: Create a new Space → select **Docker** → connect this repo (already listens on port `7860` with `Dockerfile`).
+- **Render (Free tier, Docker)**: Create a new **Web Service** → connect this repo (auto-detects `render.yaml` & `Dockerfile`).
+
+> Note: Cloud datacenter IPs are occasionally rate-limited or blocked by YouTube (`yt-dlp`). Running `python server.py` locally is the most reliable free option.
+
+### Static Only (GitHub Pages)
+Push to `main` and enable **Settings → Pages → Source: GitHub Actions**. The included workflow (`.github/workflows/pages.yml`) automatically publishes the browser-only frontend.
+
 ## Optional: Static / Browser-Only Mode
 
 You can also open or host the frontend (`index.html`, `styles.css`, `app.js`) on GitHub Pages without Python. In browser-only mode, you can use **Mic Listen** (Web Speech API), **Tab Audio** (with a Whisper-compatible endpoint in Settings), **Import CC**, **Text & Voice**, and **Conversation** modes.
